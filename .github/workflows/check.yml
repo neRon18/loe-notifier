@@ -1,10 +1,7 @@
 name: Check LOE Power Outage Schedule
 
 on:
-  schedule:
-    # Запускається кожні 15 хвилин
-    - cron: '*/15 * * * *'
-  workflow_dispatch: # Дозволяє запускати вручну для перевірки
+  workflow_dispatch:
 
 permissions:
   contents: write

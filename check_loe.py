@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timedelta, timezone
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -13,10 +14,11 @@ CHAT_IDS = [cid.strip() for cid in os.environ["TELEGRAM_CHAT_IDS"].split(",") if
 API_URL = "https://api.loe.lviv.ua/api/menus?page=1&type=photo-grafic"
 STATE_FILE = "state.json"
 
-# Скільки верхніх/свіжих елементів брати, щоб не тягнути багаторічний архів
-MAX_TOP_ITEMS = 4
-MAX_TEXT_CHARS = 3500
-MAX_IMAGES = 4
+MAX_TOP_ITEMS = 3
+MAX_IMAGES = 2
+MAX_MESSAGE_CHARS = 3500
+
+KYIV_TZ = timezone(timedelta(hours=2))
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -58,9 +60,14 @@ def clean_html(raw_html: str) -> str:
     )
     text = re.sub(r"<.*?>", "", text)
     text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", '"')
-    text = re.sub(r"[ \t]+\n", "\n", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
+    lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    # Прибираємо підряд повторювані рядки
+    deduped = []
+    for line in lines:
+        if not deduped or deduped[-1] != line:
+            deduped.append(line)
+    return "\n".join(deduped)
 
 
 def normalize_image_url(img: str) -> str | None:
@@ -70,18 +77,37 @@ def normalize_image_url(img: str) -> str | None:
     return img if img.startswith("http") else f"https://api.loe.lviv.ua{img}"
 
 
-def is_obviously_old_archive(name: str, text: str) -> bool:
-    """Відсікає старі архівні блоки з минулих років (наприклад, 2024 або початок 2026)."""
-    combined = f"{name} {text[:200]}".lower()
-    # Якщо у назві явно згадано 2024 або 2025 рік — це архів
-    if re.search(r"\b202[45]\b", combined):
+def extract_dates(text: str, default_year: int) -> list:
+    """Шукає дати формату DD.MM.YYYY або DD.MM у заголовку/тексті."""
+    found = []
+    for d, m, y in re.findall(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b", text):
+        try:
+            found.append(datetime(int(y), int(m), int(d)).date())
+        except ValueError:
+            pass
+    if not found:
+        for d, m in re.findall(r"\b(\d{1,2})\.(\d{1,2})\b", text):
+            try:
+                found.append(datetime(default_year, int(m), int(d)).date())
+            except ValueError:
+                pass
+    return found
+
+
+def is_old_item(name: str, cleaned_text: str) -> bool:
+    now_kyiv = datetime.now(KYIV_TZ).date()
+    cutoff = now_kyiv - timedelta(days=1)
+
+    combined = f"{name} {cleaned_text[:300]}".lower()
+    if re.search(r"\b202[0-5]\b", combined):
         return True
-    # Якщо є дата формату DD.MM.2026 до вересня 2026 (за потреби підлаштуйте під поточний період)
-    m = re.search(r"\b(\d{2})\.(\d{2})\.2026\b", combined)
-    if m:
-        month = int(m.group(2))
-        if month < 10:
+
+    dates = extract_dates(f"{name} {cleaned_text[:200]}", now_kyiv.year)
+    if dates:
+        latest_date = max(dates)
+        if latest_date < cutoff:
             return True
+
     return False
 
 
@@ -104,7 +130,7 @@ def extract_from_items(
         img = normalize_image_url(item.get("imageUrl") or "")
 
         cleaned = clean_html(raw_html or raw_mobile or desc)
-        old_flag = is_obviously_old_archive(name, cleaned)
+        old_flag = is_old_item(name, cleaned)
 
         summary.append(
             f"d={depth} id={item_id} name={name!r} len={len(cleaned)} img={bool(img)} old={old_flag}"
@@ -118,7 +144,7 @@ def extract_from_items(
                 collected_images.append(img)
 
         children = item.get("children") or []
-        if children and depth < 2:
+        if children and depth < 1:
             extract_from_items(children, collected_texts, collected_images, summary, depth + 1)
 
 
@@ -128,7 +154,7 @@ def download_image(session: requests.Session, url: str) -> bytes | None:
         r.raise_for_status()
         content_type = (r.headers.get("Content-Type") or "").lower()
         if "text/html" in content_type or len(r.content) < 500:
-            print(f"Пропущено не-зображення або надто малий файл: {url} ({content_type})")
+            print(f"Пропущено не-зображення: {url} ({content_type})")
             return None
         return r.content
     except Exception as exc:
@@ -154,15 +180,15 @@ def tg_post(session: requests.Session, method: str, data: dict = None, files: di
 
 def send_to_recipient(session: requests.Session, chat_id: str, text: str, image_blobs: list):
     if text:
-        chunks = [text[i : i + MAX_TEXT_CHARS] for i in range(0, len(text), MAX_TEXT_CHARS)]
-        # Обмежуємо спам, якщо текст все одно величезний
-        if len(chunks) > 3:
-            chunks = chunks[:3] + ["⚠️ Частину тексту скорочено. Перевірте: https://poweron.loe.lviv.ua/"]
-        for chunk in chunks:
-            tg_post(session, "sendMessage", data={"chat_id": chat_id, "text": chunk})
+        if len(text) > MAX_MESSAGE_CHARS:
+            text = (
+                text[:MAX_MESSAGE_CHARS].rsplit("\n", 1)[0]
+                + "\n\n✂️ Повний текст не вмістився. Перевірте: https://poweron.loe.lviv.ua/"
+            )
+        tg_post(session, "sendMessage", data={"chat_id": chat_id, "text": text})
 
     for idx, (url, blob) in enumerate(image_blobs):
-        caption = "🔄 Графік відключень" if (idx == 0 and not text) else None
+        caption = "🔄 Актуальний графік" if (idx == 0 and not text) else None
         if blob:
             ok = tg_post(
                 session,
@@ -172,7 +198,6 @@ def send_to_recipient(session: requests.Session, chat_id: str, text: str, image_
             )
             if ok:
                 continue
-        # Fallback: надіслати посилання текстом, якщо файл не завантажився
         tg_post(session, "sendMessage", data={"chat_id": chat_id, "text": f"🖼 Графік: {url}"})
 
 
@@ -199,11 +224,15 @@ def main():
 
     full_text = "\n\n".join(collected_texts).strip()
     if not full_text and not collected_images:
-        print("Актуальних графіків немає (або все відфільтровано як архів).")
+        print("Актуальних графіків на поточну дату немає.")
         return
 
     signature = hashlib.md5(
-        json.dumps({"text": full_text, "images": collected_images}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        json.dumps(
+            {"text": full_text, "images": collected_images},
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8")
     ).hexdigest()
 
     last_signature = ""
@@ -216,10 +245,7 @@ def main():
         return
 
     image_blobs = [(url, download_image(session, url)) for url in collected_images]
-
-    header = "🔄 ОНОВЛЕННЯ ГРАФІКА ВІДКЛЮЧЕНЬ\n\n"
-    footer = "\n\n🔗 https://poweron.loe.lviv.ua/"
-    final_text = f"{header}{full_text}{footer}" if full_text else ""
+    final_text = f"🔄 ОНОВЛЕННЯ ГРАФІКА ВІДКЛЮЧЕНЬ\n\n{full_text}\n\n🔗 https://poweron.loe.lviv.ua/"
 
     for cid in CHAT_IDS:
         send_to_recipient(session, cid, final_text, image_blobs)

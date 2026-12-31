@@ -4,9 +4,7 @@ import os
 import re
 import requests
 
-# Беремо налаштування із секретів GitHub
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-# Список Chat ID через кому (наприклад: "12345678,87654321")
 CHAT_IDS = [cid.strip() for cid in os.environ["TELEGRAM_CHAT_IDS"].split(",") if cid.strip()]
 
 API_URL = "https://api.loe.lviv.ua/api/menus?page=1&type=photo-grafic"
@@ -19,11 +17,14 @@ def clean_html(raw_html: str) -> str:
         return ""
     text = (
         raw_html.replace("</p>", "\n")
+        .replace("</div>", "\n")
+        .replace("</li>", "\n")
         .replace("<br>", "\n")
         .replace("<br/>", "\n")
         .replace("<br />", "\n")
     )
     text = re.sub(r"<.*?>", "", text)
+    text = re.sub(r"&nbsp;", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
@@ -35,27 +36,54 @@ def normalize_image_url(img: str) -> str | None:
     return img if img.startswith("http") else f"https://api.loe.lviv.ua{img}"
 
 
-def send_telegram_message(chat_id: str, text: str, image_url: str | None = None):
-    """Надсилає повідомлення та/або картинку в Telegram."""
-    if image_url:
-        photo_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
-        if text and len(text) <= 1024:
-            r = requests.post(photo_url, data={"chat_id": chat_id, "photo": image_url, "caption": text})
-            if r.ok:
-                return
-        else:
-            caption = "🔄 ОНОВЛЕННЯ ГРАФІКА ВІДКЛЮЧЕНЬ\n🔗 https://poweron.loe.lviv.ua/"
-            r = requests.post(photo_url, data={"chat_id": chat_id, "photo": image_url, "caption": caption})
-            if r.ok and not text:
-                return
+def extract_from_items(items: list, collected_texts: list, collected_images: list, summary: list):
+    """Рекурсивно збирає тексти та зображення з menuItems і children."""
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
 
-    if not text:
-        return
+        item_id = item.get("id")
+        name = (item.get("name") or "").strip()
+        raw_html = item.get("rawHtml") or ""
+        raw_mobile = item.get("rawMobileHtml") or ""
+        desc = item.get("description") or ""
+        img = normalize_image_url(item.get("imageUrl") or "")
 
+        text_source = raw_html or raw_mobile or desc
+        cleaned = clean_html(text_source)
+
+        summary.append(
+            f"id={item_id} name={name!r} text_len={len(cleaned)} img={bool(img)}"
+        )
+
+        if cleaned:
+            header = f"⚡ {name}\n" if name else ""
+            collected_texts.append(f"{header}{cleaned}")
+
+        if img and img not in collected_images:
+            collected_images.append(img)
+
+        children = item.get("children") or []
+        if children:
+            extract_from_items(children, collected_texts, collected_images, summary)
+
+
+def send_telegram_message(chat_id: str, text: str, images: list):
+    """Надсилає повідомлення та/або картинки в Telegram."""
     msg_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    for i in range(0, len(text), 4000):
-        chunk = text[i : i + 4000]
-        requests.post(msg_url, data={"chat_id": chat_id, "text": chunk})
+    photo_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+
+    if text:
+        for i in range(0, len(text), 4000):
+            chunk = text[i : i + 4000]
+            requests.post(msg_url, data={"chat_id": chat_id, "text": chunk}, timeout=20)
+
+    for idx, img_url in enumerate(images):
+        caption = "🔄 ОНОВЛЕННЯ ГРАФІКА ВІДКЛЮЧЕНЬ" if (idx == 0 and not text) else None
+        payload = {"chat_id": chat_id, "photo": img_url}
+        if caption:
+            payload["caption"] = caption
+        requests.post(photo_url, data=payload, timeout=20)
 
 
 def main():
@@ -72,36 +100,27 @@ def main():
 
     members = data.get("hydra:member", [])
     if not members:
-        print("Не знайдено даних у відповіді API. Ключі верхнього рівня:", list(data.keys()))
+        print("Не знайдено даних у відповіді API.")
         return
 
-    items = members[0].get("menuItems", [])
-    if not items:
-        print("Не знайдено menuItems. Ключі першого елемента hydra:member:", list(members[0].keys()))
+    collected_texts = []
+    collected_images = []
+    summary = []
+
+    for member in members:
+        extract_from_items(member.get("menuItems", []), collected_texts, collected_images, summary)
+
+    print("Зведення по елементах:", " | ".join(summary))
+
+    full_text = "\n\n".join(collected_texts)
+    if not full_text and not collected_images:
+        print("Усі елементи порожні (графіки наразі не опубліковані в цьому меню API).")
         return
 
-    parts = []
-    image_url = None
-    for item in items:
-        name = item.get("name", "")
-        raw_html = item.get("rawHtml", "")
-        if raw_html:
-            cleaned = clean_html(raw_html)
-            if cleaned:
-                header = f"⚡ {name}\n" if name else ""
-                parts.append(f"{header}{cleaned}")
-        if not image_url:
-            image_url = normalize_image_url(
-                item.get("imageUrl") or item.get("image") or item.get("photoUrl") or ""
-            )
-
-    full_text = "\n\n".join(parts)
-    if not full_text and not image_url:
-        print("Текст і зображення графіка порожні. Ключі першого елемента:", list(items[0].keys()))
-        print("Приклад першого елемента:", json.dumps(items[0], ensure_ascii=False)[:1000])
-        return
-
-    signature = hashlib.md5(f"{full_text}|{image_url}".encode("utf-8")).hexdigest()
+    payload_for_hash = json.dumps(
+        {"text": full_text, "images": collected_images}, ensure_ascii=False, sort_keys=True
+    )
+    signature = hashlib.md5(payload_for_hash.encode("utf-8")).hexdigest()
 
     last_signature = ""
     if os.path.exists(STATE_FILE):
@@ -118,7 +137,7 @@ def main():
         else ""
     )
     for cid in CHAT_IDS:
-        send_telegram_message(cid, final_message, image_url)
+        send_telegram_message(cid, final_message, collected_images)
         print(f"Надіслано користувачу {cid}")
 
     with open(STATE_FILE, "w", encoding="utf-8") as f:

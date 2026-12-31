@@ -62,7 +62,6 @@ def clean_html(raw_html: str) -> str:
     text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", '"')
     lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
     lines = [line for line in lines if line]
-    # Прибираємо підряд повторювані рядки
     deduped = []
     for line in lines:
         if not deduped or deduped[-1] != line:
@@ -78,7 +77,6 @@ def normalize_image_url(img: str) -> str | None:
 
 
 def extract_dates(text: str, default_year: int) -> list:
-    """Шукає дати формату DD.MM.YYYY або DD.MM у заголовку/тексті."""
     found = []
     for d, m, y in re.findall(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b", text):
         try:
@@ -111,6 +109,19 @@ def is_old_item(name: str, cleaned_text: str) -> bool:
     return False
 
 
+def extract_menu_containers(data) -> list:
+    """Нормалізує відповідь API (dict Hydra або list) до списку меню-об'єктів."""
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        members = data.get("hydra:member")
+        if isinstance(members, list):
+            return [x for x in members if isinstance(x, dict)]
+        if isinstance(data.get("menuItems"), list):
+            return [data]
+    return []
+
+
 def extract_from_items(
     items: list,
     collected_texts: list,
@@ -118,7 +129,10 @@ def extract_from_items(
     summary: list,
     depth: int = 0,
 ):
-    for item in items or []:
+    if not isinstance(items, list):
+        return
+
+    for item in items:
         if not isinstance(item, dict):
             continue
 
@@ -143,8 +157,8 @@ def extract_from_items(
             if img and img not in collected_images and len(collected_images) < MAX_IMAGES:
                 collected_images.append(img)
 
-        children = item.get("children") or []
-        if children and depth < 1:
+        children = item.get("children")
+        if isinstance(children, list) and children and depth < 1:
             extract_from_items(children, collected_texts, collected_images, summary, depth + 1)
 
 
@@ -207,18 +221,21 @@ def main():
     resp.raise_for_status()
     data = resp.json()
 
-    members = data.get("hydra:member", [])
-    if not members:
-        print("Не знайдено hydra:member у відповіді API.")
+    containers = extract_menu_containers(data)
+    if not containers:
+        print(f"Неочікуваний формат відповіді API ({type(data).__name__}): {str(data)[:500]}")
         return
 
     collected_texts = []
     collected_images = []
     summary = []
 
-    for member in members:
-        top_items = (member.get("menuItems") or [])[:MAX_TOP_ITEMS]
-        extract_from_items(top_items, collected_texts, collected_images, summary, depth=0)
+    for container in containers:
+        menu_items = container.get("menuItems")
+        if isinstance(menu_items, list):
+            extract_from_items(menu_items[:MAX_TOP_ITEMS], collected_texts, collected_images, summary, depth=0)
+        else:
+            extract_from_items([container], collected_texts, collected_images, summary, depth=0)
 
     print("Зведення:", " | ".join(summary))
 
